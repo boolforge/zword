@@ -1,10 +1,10 @@
-//! COFF object files (`.obj` from MSVC and Clang, `.o` from MinGW GCC) laid
-//! out as a linked PE32+ image.
+//! COFF object files (`.obj` from MSVC and Clang, `.o` from MinGW and DJGPP)
+//! laid out as a linked PE image.
 //!
 //! Like [`crate::elf_rel`], the object's sections get synthetic addresses
-//! and its relocations are applied (IMAGE_REL_AMD64_* and IMAGE_REL_ARM64_*
-//! types, with the addend stored at the site as the PE/COFF specification
-//! defines), and the result is written as a PE32+ DLL with no entry point:
+//! and its relocations are applied for i386, AMD64 and ARM64. i386 supports
+//! both PE/COFF REL32 addends and the section-relative addends emitted by
+//! GNU/DJGPP COFF; the result is written as PE32 for i386 and PE32+ otherwise:
 //!
 //! - sections are merged by kind into `.text`, `.rdata`, `.pdata`, `.data`
 //!   and `.bss`, each object section at its declared alignment; the order
@@ -39,6 +39,7 @@ const MAX_SECTIONS: usize = 1 << 20;
 const MAX_SYMBOLS: usize = 4 << 20;
 const MAX_RELOCATIONS: usize = 32 << 20;
 const MAX_EXAMPLES: usize = 16;
+const MACHINE_I386: u16 = 0x014c;
 const MACHINE_AMD64: u16 = 0x8664;
 const MACHINE_ARM64: u16 = 0xaa64;
 const BIGOBJ_CLASS: [u8; 16] = [
@@ -154,11 +155,13 @@ pub fn probe(head: &[u8], length: u64) -> Option<CoffKind> {
 /// Why a COFF object is not laid out, or `None` for one that is.
 pub fn unsupported_reason(kind: CoffKind) -> Option<String> {
     match kind {
-        CoffKind::Object { machine, .. } if matches!(machine, MACHINE_AMD64 | MACHINE_ARM64) => {
+        CoffKind::Object { machine, .. }
+            if matches!(machine, MACHINE_I386 | MACHINE_AMD64 | MACHINE_ARM64) =>
+        {
             None
         }
         CoffKind::Object { machine, .. } => Some(format!(
-            "COFF object for {}: zword lays out and relocates AMD64 and ARM64 COFF objects only, \
+            "COFF object for {}: zword lays out and relocates i386, AMD64 and ARM64 COFF objects only, \
              so this object's sections have no addresses and its code is not analyzed",
             machine_name(machine)
         )),
@@ -259,7 +262,7 @@ fn align_up(value: u64, align: u64) -> u64 {
     value.div_ceil(align) * align
 }
 
-/// Lay out an AMD64 or ARM64 COFF object as a PE32+ image.
+/// Lay out an i386, AMD64 or ARM64 COFF object as a PE32/PE32+ image.
 ///
 /// A branch whose relocation cannot be applied is pointed at a synthesized
 /// trap function ([`crate::elf_rel::UNRESOLVED_MARKER`]) instead of keeping
@@ -291,7 +294,11 @@ fn layout_with(
     let CoffKind::Object { machine, big } = kind else {
         unreachable!("import objects are refused above");
     };
-    let x86 = machine == MACHINE_AMD64;
+    let x86_32 = machine == MACHINE_I386;
+    let x86_64 = machine == MACHINE_AMD64;
+    let x86 = x86_32 || x86_64;
+    let pointer_width = if x86_32 { 4u64 } else { 8u64 };
+    let optional_header_size: usize = if x86_32 { 224 } else { 240 };
     let (section_count, symbols_at, symbol_count, sections_at, symbol_size) = if big {
         (
             read_u32(bytes, 44).context("header")? as usize,
@@ -513,6 +520,21 @@ fn layout_with(
     }
 
     // Undefined symbols: an import slot each; `__imp_X` names the slot of X.
+    let i386_pc_relative_model = if x86_32 {
+        detect_i386_pc_relative_model(bytes, &sections, &symbols)
+    } else {
+        I386PcRelModel::Standard
+    };
+    if x86_32 {
+        report.warnings.push(match i386_pc_relative_model {
+            I386PcRelModel::Standard =>
+                "i386 REL32: detected standard PE/COFF addends".to_owned(),
+            I386PcRelModel::SectionRelative =>
+                "i386 REL32: detected GNU/DJGPP section-relative addends".to_owned(),
+            I386PcRelModel::Ambiguous =>
+                "i386 REL32: mixed addend conventions; ambiguous REL32 relocations are left unapplied".to_owned(),
+        });
+    }
     let undefined =
         |symbol: &Symbol| symbol.section == 0 && symbol.value == 0 && symbol.name != "__ImageBase";
     let resolved_weak = |index: usize| -> usize {
@@ -533,7 +555,7 @@ fn layout_with(
     let mut extern_names: Vec<String> = Vec::new();
     let mut extern_ids: BTreeMap<String, usize> = BTreeMap::new();
     let mut referenced: Vec<bool> = vec![false; symbols.len()];
-    // Symbols a branch names: AMD64 REL32 at the rel32 of a call or jmp,
+    // Symbols a branch names: i386/AMD64 REL32 at the rel32 of a call or jmp,
     // ARM64 BRANCH26.
     let mut branched: Vec<bool> = vec![false; symbols.len()];
     let relocation_rows = |section: &Section| -> Result<(usize, usize)> {
@@ -571,8 +593,9 @@ fn layout_with(
             if let Some(flag) = referenced.get_mut(symbol) {
                 *flag = true;
             }
+            let branch_kind = if x86_32 { 0x14 } else if x86_64 { 4 } else { 3 };
             let branch = if x86 {
-                kind == 4
+                kind == branch_kind
                     && section.executable()
                     && !section.uninitialized()
                     && site
@@ -581,7 +604,7 @@ fn layout_with(
                         .and_then(|at| bytes.get(section.raw_at as usize + at))
                         .is_some_and(|&opcode| matches!(opcode, 0xe8 | 0xe9))
             } else {
-                kind == 3
+                kind == branch_kind
             };
             if branch && let Some(flag) = branched.get_mut(symbol) {
                 *flag = true;
@@ -629,8 +652,8 @@ fn layout_with(
         }
         exports.entry(symbol.name.clone()).or_insert(index);
     }
-    // The PE readers name x86-64 import stubs by their `jmp [slot]`; an ARM64
-    // stub is named by an export row instead. Value: usize::MAX - extern id.
+    // x86 import stubs are named by their `jmp [slot]`; ARM64 stubs use
+    // export rows instead. Value: usize::MAX - extern id.
     if !x86 {
         for (id, name) in extern_names.iter().enumerate() {
             exports.entry(name.clone()).or_insert(usize::MAX - id);
@@ -646,7 +669,7 @@ fn layout_with(
     }
 
     // Synthesized section sizes.
-    let stub_bytes: u64 = if x86 { 8 } else { 16 };
+    let stub_bytes: u64 = if x86_32 { 6 } else if x86_64 { 8 } else { 16 };
     let marker_offset = stub_bytes * extern_names.len() as u64;
     if !extern_names.is_empty() || reserve_marker {
         let marker = if reserve_marker {
@@ -656,15 +679,15 @@ fn layout_with(
         };
         group_sizes.insert(Group::Stubs, marker_offset + marker);
     }
-    // .idata: descriptors (2 x 20), ILT and IAT ((n+1) x 8 each), the
-    // library name, hint/name rows.
+    // .idata: descriptors (2 x 20), ILT and IAT ((n+1) x pointer_width each),
+    // the library name, hint/name rows.
     let mut idata_layout = None;
     if !extern_names.is_empty() {
         let n = extern_names.len() as u64;
         let descriptors = 0u64;
         let ilt = 40u64;
-        let iat = ilt + 8 * (n + 1);
-        let library = iat + 8 * (n + 1);
+        let iat = ilt + pointer_width * (n + 1);
+        let library = iat + pointer_width * (n + 1);
         let mut hints = Vec::with_capacity(extern_names.len());
         let mut cursor = align_up(library + EXTERNALS_LIBRARY.len() as u64 + 1, 2);
         for name in &extern_names {
@@ -720,7 +743,7 @@ fn layout_with(
     let mut unresolved_branches = 0u64;
     let slot_rva = |id: usize| {
         let (_, _, iat, _, _) = idata_layout.as_ref().expect("externs have an IAT");
-        group_rva[&Group::Idata] + iat + 8 * id as u64
+        group_rva[&Group::Idata] + iat + pointer_width * id as u64
     };
     for (index, section) in sections.iter().enumerate() {
         if let Some(rva) = section_rva(index) {
@@ -829,7 +852,9 @@ fn layout_with(
                 continue;
             }
             let failure: Option<String> = 'apply: {
-                let width = if x86 {
+                let width = if x86_32 {
+                    i386_width(kind)
+                } else if x86_64 {
                     amd64_width(kind)
                 } else {
                     arm64_width(kind)
@@ -852,10 +877,13 @@ fn layout_with(
                 let context = CoffContext {
                     s: target,
                     p: place,
+                    source_section_start: base_rva,
                     section_index: pe_section_index(target),
                     section_start: pe_section_start(target),
                 };
-                let result = if x86 {
+                let result = if x86_32 {
+                    apply_i386(kind, &context, field, i386_pc_relative_model)
+                } else if x86_64 {
                     apply_amd64(kind, &context, field)
                 } else {
                     apply_arm64(kind, &context, field)
@@ -907,7 +935,10 @@ fn layout_with(
         contents.get_mut(&Group::Pdata),
         group_rva.get(&Group::Pdata),
     ) {
-        let entry = if x86 { 12 } else { 8 };
+        let entry = if x86_64 { 12 } else if machine == MACHINE_ARM64 { 8 } else { 0 };
+        if entry == 0 {
+            // i386 has no PE runtime-function table; keep .pdata as raw data.
+        } else {
         let mut rows: Vec<Vec<u8>> = pdata
             .chunks_exact(entry)
             .map(<[u8]>::to_vec)
@@ -920,6 +951,7 @@ fn layout_with(
             pdata[index * entry..index * entry + entry].copy_from_slice(row);
         }
         pdata_rva_size = Some((rva, used as u64));
+        }
     }
 
     // Stubs.
@@ -928,7 +960,11 @@ fn layout_with(
             let here = stub_rva(id);
             let slot = slot_rva(id);
             let at = (stub_bytes * id as u64) as usize;
-            if x86 {
+            if x86_32 {
+                let address = (IMAGE_BASE + slot) as u32;
+                stubs[at..at + 2].copy_from_slice(&[0xff, 0x25]);
+                stubs[at + 2..at + 6].copy_from_slice(&address.to_le_bytes());
+            } else if x86_64 {
                 let displacement = (slot as i64 - (here + 6) as i64) as i32;
                 stubs[at..at + 2].copy_from_slice(&[0xff, 0x25]);
                 stubs[at + 2..at + 6].copy_from_slice(&displacement.to_le_bytes());
@@ -976,8 +1012,12 @@ fn layout_with(
         for (id, name) in extern_names.iter().enumerate() {
             let hint = hints[id];
             for table in [*ilt, *iat] {
-                let at = (table + 8 * id as u64) as usize;
-                idata[at..at + 8].copy_from_slice(&(base + hint).to_le_bytes());
+                let at = (table + pointer_width * id as u64) as usize;
+                if x86_32 {
+                    idata[at..at + 4].copy_from_slice(&((base + hint) as u32).to_le_bytes());
+                } else {
+                    idata[at..at + 8].copy_from_slice(&(base + hint).to_le_bytes());
+                }
             }
             let at = (hint + 2) as usize;
             idata[at..at + name.len()].copy_from_slice(name.as_bytes());
@@ -985,7 +1025,7 @@ fn layout_with(
         let at = *library as usize;
         idata[at..at + EXTERNALS_LIBRARY.len()].copy_from_slice(EXTERNALS_LIBRARY.as_bytes());
         import_directory = Some((base + descriptors, 40u64));
-        iat_directory = Some((base + iat, 8 * (extern_names.len() as u64 + 1)));
+        iat_directory = Some((base + iat, pointer_width * (extern_names.len() as u64 + 1)));
     }
 
     // Export directory.
@@ -1036,7 +1076,7 @@ fn layout_with(
         .map(|(&group, &size)| (group, group_rva[&group], size))
         .collect();
     let headers_size = align_up(
-        0x40 + 4 + 20 + 240 + 40 * groups.len() as u64,
+        0x40 + 4 + 20 + optional_header_size as u64 + 40 * groups.len() as u64,
         FILE_ALIGNMENT,
     );
     let mut out = vec![0u8; headers_size as usize];
@@ -1046,7 +1086,7 @@ fn layout_with(
     let coff = 0x44;
     out[coff..coff + 2].copy_from_slice(&machine.to_le_bytes());
     out[coff + 2..coff + 4].copy_from_slice(&(groups.len() as u16).to_le_bytes());
-    out[coff + 16..coff + 18].copy_from_slice(&240u16.to_le_bytes());
+    out[coff + 16..coff + 18].copy_from_slice(&(optional_header_size as u16).to_le_bytes());
     // EXECUTABLE_IMAGE | LARGE_ADDRESS_AWARE | DLL
     out[coff + 18..coff + 20].copy_from_slice(&0x2022u16.to_le_bytes());
     let optional = coff + 20;
@@ -1059,7 +1099,7 @@ fn layout_with(
     let put64 = |out: &mut Vec<u8>, at: usize, value: u64| {
         out[at..at + 8].copy_from_slice(&value.to_le_bytes())
     };
-    put16(&mut out, optional, 0x20b);
+    put16(&mut out, optional, if x86_32 { 0x10b } else { 0x20b });
     let code_size: u64 = groups
         .iter()
         .filter(|(group, _, _)| matches!(group, Group::Text | Group::Stubs))
@@ -1071,7 +1111,16 @@ fn layout_with(
         optional + 20,
         groups.first().map_or(0, |(_, rva, _)| *rva) as u32,
     );
-    put64(&mut out, optional + 24, IMAGE_BASE);
+    if x86_32 {
+        put32(
+            &mut out,
+            optional + 24,
+            group_rva.get(&Group::Data).copied().unwrap_or(0) as u32,
+        );
+        put32(&mut out, optional + 28, IMAGE_BASE as u32);
+    } else {
+        put64(&mut out, optional + 24, IMAGE_BASE);
+    }
     put32(&mut out, optional + 32, SECTION_ALIGNMENT as u32);
     put32(&mut out, optional + 36, FILE_ALIGNMENT as u32);
     put16(&mut out, optional + 40, 6);
@@ -1079,14 +1128,23 @@ fn layout_with(
     put32(&mut out, optional + 56, size_of_image as u32);
     put32(&mut out, optional + 60, headers_size as u32);
     put16(&mut out, optional + 68, 3);
-    put64(&mut out, optional + 72, 0x10_0000);
-    put64(&mut out, optional + 80, 0x1000);
-    put64(&mut out, optional + 88, 0x10_0000);
-    put64(&mut out, optional + 96, 0x1000);
-    put32(&mut out, optional + 108, 16);
+    if x86_32 {
+        put32(&mut out, optional + 72, 0x10_0000);
+        put32(&mut out, optional + 76, 0x1000);
+        put32(&mut out, optional + 80, 0x10_0000);
+        put32(&mut out, optional + 84, 0x1000);
+        put32(&mut out, optional + 92, 16);
+    } else {
+        put64(&mut out, optional + 72, 0x10_0000);
+        put64(&mut out, optional + 80, 0x1000);
+        put64(&mut out, optional + 88, 0x10_0000);
+        put64(&mut out, optional + 96, 0x1000);
+        put32(&mut out, optional + 108, 16);
+    }
+    let directory_offset = if x86_32 { 96 } else { 112 };
     let directory = |out: &mut Vec<u8>, index: usize, value: Option<(u64, u64)>| {
         if let Some((rva, size)) = value {
-            let at = optional + 112 + index * 8;
+            let at = optional + directory_offset + index * 8;
             out[at..at + 4].copy_from_slice(&(rva as u32).to_le_bytes());
             out[at + 4..at + 8].copy_from_slice(&(size as u32).to_le_bytes());
         }
@@ -1095,7 +1153,7 @@ fn layout_with(
     directory(&mut out, 1, import_directory);
     directory(&mut out, 3, pdata_rva_size);
     directory(&mut out, 12, iat_directory);
-    let table = optional + 240;
+    let table = optional + optional_header_size;
     let mut raw_at = headers_size;
     let mut raw_placements = Vec::new();
     for (index, &(group, rva, size)) in groups.iter().enumerate() {
@@ -1122,12 +1180,13 @@ fn layout_with(
     report.warnings.insert(
         0,
         format!(
-            "{} COFF object laid out by zword as a PE32+ image (layout v{LAYOUT_VERSION}): {} \
+            "{} COFF object laid out by zword as a {} image (layout v{LAYOUT_VERSION}): {} \
              object sections were merged into .text, .rdata, .pdata, .data and .bss at \
              synthetic addresses from image base 0x{IMAGE_BASE:x}; {} relocations were applied, \
              so bytes at relocation sites are linked values, not the stored bytes; file offsets \
              refer to this derived image, not the object",
             report.architecture,
+            if x86_32 { "PE32" } else { "PE32+" },
             report.sections.len(),
             report.relocations_applied
         ),
@@ -1185,8 +1244,143 @@ fn layout_with(
 struct CoffContext {
     s: u64,
     p: u64,
+    source_section_start: u64,
     section_index: u16,
     section_start: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum I386PcRelModel {
+    Standard,
+    SectionRelative,
+    Ambiguous,
+}
+
+fn i386_width(kind: u16) -> Option<u64> {
+    Some(match kind {
+        0x0001 | 0x0002 | 0x0009 | 0x000a => 2,
+        0x0006 | 0x0007 | 0x000b | 0x000c | 0x0014 => 4,
+        0x000d => 1,
+        _ => return None,
+    })
+}
+
+fn detect_i386_pc_relative_model(
+    bytes: &[u8],
+    sections: &[Section],
+    symbols: &[Option<Symbol>],
+) -> I386PcRelModel {
+    let mut section_relative = 0usize;
+    let mut standard = 0usize;
+    for section in sections {
+        let overflow = section.characteristics & SCN_NRELOC_OVFL != 0
+            && section.relocation_count > 0xffff;
+        let skip = usize::from(overflow);
+        let count = (section.relocation_count as usize).saturating_sub(skip);
+        let start = section.relocations_at as usize + skip * 10;
+        if start.checked_add(count * 10).is_none_or(|end| end > bytes.len()) {
+            continue;
+        }
+        for row in 0..count {
+            let at = start + row * 10;
+            let site = read_u32(bytes, at).unwrap_or(u32::MAX) as usize;
+            let symbol_index = read_u32(bytes, at + 4).unwrap_or(u32::MAX) as usize;
+            let kind = read_u16(bytes, at + 8).unwrap_or(0);
+            if kind != 0x0014
+                || site.checked_add(4).is_none_or(|end| end > section.raw_size as usize)
+            {
+                continue;
+            }
+            let Some(field_at) = (section.raw_at as usize).checked_add(site) else {
+                continue;
+            };
+            let Some(addend) = read_u32(bytes, field_at).map(|value| value as i32 as i64) else {
+                continue;
+            };
+            let Some(symbol) = symbols.get(symbol_index).and_then(Option::as_ref) else {
+                continue;
+            };
+            if addend + site as i64 + 4 == i64::from(symbol.value) {
+                section_relative += 1;
+            } else {
+                standard += 1;
+            }
+        }
+    }
+    match (section_relative, standard) {
+        (0, _) => I386PcRelModel::Standard,
+        (_, 0) => I386PcRelModel::SectionRelative,
+        (gnu, ms) if gnu >= ms.saturating_mul(4) => I386PcRelModel::SectionRelative,
+        (gnu, ms) if ms >= gnu.saturating_mul(4) => I386PcRelModel::Standard,
+        _ => I386PcRelModel::Ambiguous,
+    }
+}
+
+fn add_i386(field: &mut [u8], value: i64, signed: bool) -> Result<(), String> {
+    match (field.len(), signed) {
+        (2, true) => {
+            let current = i16::from_le_bytes(field.try_into().map_err(|_| "bad 16-bit field")?);
+            let sum = i64::from(current) + value;
+            let result = i16::try_from(sum)
+                .map_err(|_| format!("signed 16-bit relocation value {sum} is out of range"))?;
+            field.copy_from_slice(&result.to_le_bytes());
+        }
+        (2, false) => {
+            let current = u16::from_le_bytes(field.try_into().map_err(|_| "bad 16-bit field")?);
+            let sum = i64::from(current) + value;
+            let result = u16::try_from(sum)
+                .map_err(|_| format!("unsigned 16-bit relocation value {sum} is out of range"))?;
+            field.copy_from_slice(&result.to_le_bytes());
+        }
+        (4, true) => {
+            let current = i32::from_le_bytes(field.try_into().map_err(|_| "bad 32-bit field")?);
+            let sum = i64::from(current) + value;
+            let result = i32::try_from(sum)
+                .map_err(|_| format!("signed 32-bit relocation value {sum} is out of range"))?;
+            field.copy_from_slice(&result.to_le_bytes());
+        }
+        (4, false) => {
+            let current = u32::from_le_bytes(field.try_into().map_err(|_| "bad 32-bit field")?);
+            let sum = i128::from(current) + i128::from(value);
+            let result = u32::try_from(sum)
+                .map_err(|_| format!("unsigned 32-bit relocation value {sum} is out of range"))?;
+            field.copy_from_slice(&result.to_le_bytes());
+        }
+        _ => return Err(format!("unsupported i386 relocation field width {}", field.len())),
+    }
+    Ok(())
+}
+
+fn apply_i386(
+    kind: u16,
+    c: &CoffContext,
+    field: &mut [u8],
+    pc_relative_model: I386PcRelModel,
+) -> Result<(), String> {
+    match kind {
+        0x0001 => add_i386(field, (IMAGE_BASE + c.s) as i64, false), // DIR16
+        0x0002 => add_i386(field, c.s as i64 - (c.p as i64 + 2), true), // REL16
+        0x0006 => add_i386(field, (IMAGE_BASE + c.s) as i64, false), // DIR32
+        0x0007 => add_i386(field, c.s as i64, false), // DIR32NB
+        0x000a => {
+            let value = c.section_index.to_le_bytes();
+            if field.len() != 2 {
+                return Err("SECTION relocation is not 16 bits".to_owned());
+            }
+            field.copy_from_slice(&value);
+            Ok(())
+        }
+        0x000b => add_i386(field, (c.s - c.section_start) as i64, false), // SECREL
+        0x0014 => match pc_relative_model {
+            I386PcRelModel::Standard =>
+                add_i386(field, c.s as i64 - (c.p as i64 + 4), true),
+            I386PcRelModel::SectionRelative =>
+                add_i386(field, c.s as i64 - c.source_section_start as i64, true),
+            I386PcRelModel::Ambiguous =>
+                Err("ambiguous i386 REL32 addend convention".to_owned()),
+        },
+        _ => Err(format!("unsupported i386 relocation type {kind:#x}")),
+    }
 }
 
 fn amd64_width(kind: u16) -> Option<u64> {
@@ -1359,6 +1553,7 @@ mod tests {
         let context = CoffContext {
             s: 0x5000 + 0x12_3456,
             p: 0x1000,
+            source_section_start: 0,
             section_index: 2,
             section_start: 0x5000,
         };
@@ -1372,4 +1567,113 @@ mod tests {
         };
         assert!(apply_arm64(0xa, &far, &mut 0x9140_0000u32.to_le_bytes()).is_err());
     }
+
+    #[test]
+    fn i386_widths_cover_common_coff_relocations() {
+        assert_eq!(i386_width(0x0001), Some(2));
+        assert_eq!(i386_width(0x0002), Some(2));
+        assert_eq!(i386_width(0x0006), Some(4));
+        assert_eq!(i386_width(0x0007), Some(4));
+        assert_eq!(i386_width(0x000a), Some(2));
+        assert_eq!(i386_width(0x000b), Some(4));
+        assert_eq!(i386_width(0x0014), Some(4));
+        assert_eq!(i386_width(0x0000), None);
+    }
+
+    #[test]
+    fn i386_standard_rel32_uses_pe_coff_place() {
+        let context = CoffContext {
+            s: 0x7000,
+            p: 0x5100,
+            source_section_start: 0x5000,
+            section_index: 1,
+            section_start: 0x7000,
+        };
+        let mut field = 0i32.to_le_bytes();
+        apply_i386(0x0014, &context, &mut field, I386PcRelModel::Standard).unwrap();
+        assert_eq!(i32::from_le_bytes(field), 0x1efc);
+    }
+
+    #[test]
+    fn i386_djgpp_rel32_uses_section_relative_addend() {
+        let context = CoffContext {
+            s: 0x7000,
+            p: 0x5100,
+            source_section_start: 0x5000,
+            section_index: 1,
+            section_start: 0x7000,
+        };
+        let mut field = (-0x104i32).to_le_bytes();
+        apply_i386(0x0014, &context, &mut field, I386PcRelModel::SectionRelative).unwrap();
+        assert_eq!(i32::from_le_bytes(field), 0x1efc);
+    }
+
+    #[test]
+    fn i386_dir32_and_section_relocations_are_checked() {
+        let context = CoffContext {
+            s: 0x2000,
+            p: 0x1000,
+            source_section_start: 0x1000,
+            section_index: 3,
+            section_start: 0x2000,
+        };
+        let mut absolute = 0u32.to_le_bytes();
+        apply_i386(0x0006, &context, &mut absolute, I386PcRelModel::Standard).unwrap();
+        assert_eq!(u32::from_le_bytes(absolute), (IMAGE_BASE + 0x2000) as u32);
+        let mut section = 0u16.to_le_bytes();
+        apply_i386(0x000a, &context, &mut section, I386PcRelModel::Standard).unwrap();
+        assert_eq!(u16::from_le_bytes(section), 3);
+    }
+
+    #[test]
+    fn i386_pc_relative_model_detects_djgpp_addends() {
+        let raw_size = 0x105usize;
+        let raw_at = 60usize;
+        let reloc_at = raw_at + raw_size;
+        let symbols_at = reloc_at + 10;
+        let mut bytes = vec![0u8; symbols_at + 18];
+        bytes[0..2].copy_from_slice(&MACHINE_I386.to_le_bytes());
+        bytes[2..4].copy_from_slice(&1u16.to_le_bytes());
+        bytes[8..12].copy_from_slice(&(symbols_at as u32).to_le_bytes());
+        bytes[12..16].copy_from_slice(&1u32.to_le_bytes());
+        let section = 20;
+        bytes[section..section + 5].copy_from_slice(b".text");
+        bytes[section + 16..section + 20].copy_from_slice(&(raw_size as u32).to_le_bytes());
+        bytes[section + 20..section + 24].copy_from_slice(&(raw_at as u32).to_le_bytes());
+        bytes[section + 24..section + 28].copy_from_slice(&(reloc_at as u32).to_le_bytes());
+        bytes[section + 32..section + 34].copy_from_slice(&1u16.to_le_bytes());
+        bytes[section + 36..section + 40].copy_from_slice(&0x6000_0020u32.to_le_bytes());
+        bytes[raw_at + 0x100..raw_at + 0x104].copy_from_slice(&(-0x104i32).to_le_bytes());
+        bytes[reloc_at..reloc_at + 4].copy_from_slice(&0x100u32.to_le_bytes());
+        bytes[reloc_at + 4..reloc_at + 8].copy_from_slice(&0u32.to_le_bytes());
+        bytes[reloc_at + 8..reloc_at + 10].copy_from_slice(&0x14u16.to_le_bytes());
+        bytes[symbols_at..symbols_at + 8].copy_from_slice(b"_target\0");
+        bytes[symbols_at + 8..symbols_at + 12].copy_from_slice(&0u32.to_le_bytes());
+        bytes[symbols_at + 12..symbols_at + 14].copy_from_slice(&0i16.to_le_bytes());
+        bytes[symbols_at + 14..symbols_at + 16].copy_from_slice(&0u16.to_le_bytes());
+        bytes[symbols_at + 16] = 2;
+        bytes[symbols_at + 17] = 0;
+        let sections = vec![Section {
+            name: ".text".to_owned(),
+            virtual_size: 0,
+            raw_size: raw_size as u32,
+            raw_at: raw_at as u32,
+            relocations_at: reloc_at as u32,
+            relocation_count: 1,
+            characteristics: 0x6000_0020,
+        }];
+        let symbols = vec![Some(Symbol {
+            name: "_target".to_owned(),
+            value: 0,
+            section: 0,
+            kind: 0,
+            class: 2,
+            weak_default: None,
+        })];
+        assert_eq!(
+            detect_i386_pc_relative_model(&bytes, &sections, &symbols),
+            I386PcRelModel::SectionRelative
+        );
+    }
+
 }
