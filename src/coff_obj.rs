@@ -561,7 +561,7 @@ fn layout_with(
     let relocation_rows = |section: &Section| -> Result<(usize, usize)> {
         let overflow =
             section.characteristics & SCN_NRELOC_OVFL != 0 && section.relocation_count > 0xffff;
-        let skip = usize::from(overflow);
+        let skip = if overflow { 1usize } else { 0usize };
         let count = (section.relocation_count as usize).saturating_sub(skip);
         let start = section.relocations_at as usize + skip * 10;
         ensure!(
@@ -1278,7 +1278,10 @@ fn detect_i386_pc_relative_model(
         let skip = usize::from(overflow);
         let count = (section.relocation_count as usize).saturating_sub(skip);
         let start = section.relocations_at as usize + skip * 10;
-        if start.checked_add(count * 10).is_none_or(|end| end > bytes.len()) {
+        let Some(end) = count.checked_mul(10).and_then(|length| start.checked_add(length)) else {
+            continue;
+        };
+        if end > bytes.len() {
             continue;
         }
         for row in 0..count {
@@ -1319,28 +1322,28 @@ fn detect_i386_pc_relative_model(
 fn add_i386(field: &mut [u8], value: i64, signed: bool) -> Result<(), String> {
     match (field.len(), signed) {
         (2, true) => {
-            let current = i16::from_le_bytes(field.try_into().map_err(|_| "bad 16-bit field")?);
+            let current = i16::from_le_bytes([field[0], field[1]]);
             let sum = i64::from(current) + value;
             let result = i16::try_from(sum)
                 .map_err(|_| format!("signed 16-bit relocation value {sum} is out of range"))?;
             field.copy_from_slice(&result.to_le_bytes());
         }
         (2, false) => {
-            let current = u16::from_le_bytes(field.try_into().map_err(|_| "bad 16-bit field")?);
+            let current = u16::from_le_bytes([field[0], field[1]]);
             let sum = i64::from(current) + value;
             let result = u16::try_from(sum)
                 .map_err(|_| format!("unsigned 16-bit relocation value {sum} is out of range"))?;
             field.copy_from_slice(&result.to_le_bytes());
         }
         (4, true) => {
-            let current = i32::from_le_bytes(field.try_into().map_err(|_| "bad 32-bit field")?);
+            let current = i32::from_le_bytes([field[0], field[1], field[2], field[3]]);
             let sum = i64::from(current) + value;
             let result = i32::try_from(sum)
                 .map_err(|_| format!("signed 32-bit relocation value {sum} is out of range"))?;
             field.copy_from_slice(&result.to_le_bytes());
         }
         (4, false) => {
-            let current = u32::from_le_bytes(field.try_into().map_err(|_| "bad 32-bit field")?);
+            let current = u32::from_le_bytes([field[0], field[1], field[2], field[3]]);
             let sum = i128::from(current) + i128::from(value);
             let result = u32::try_from(sum)
                 .map_err(|_| format!("unsigned 32-bit relocation value {sum} is out of range"))?;
