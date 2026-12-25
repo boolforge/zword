@@ -1679,4 +1679,69 @@ mod tests {
         );
     }
 
+
+    #[test]
+    fn i386_layout_emits_pe32_headers_and_32bit_import_stubs() {
+        let raw_at = 60usize;
+        let reloc_at = raw_at + 5;
+        let symbols_at = reloc_at + 10;
+        let string_at = symbols_at + 2 * 18;
+        let mut bytes = vec![0u8; string_at + 4];
+
+        // COFF file header.
+        bytes[0..2].copy_from_slice(&MACHINE_I386.to_le_bytes());
+        bytes[2..4].copy_from_slice(&1u16.to_le_bytes());
+        bytes[8..12].copy_from_slice(&(symbols_at as u32).to_le_bytes());
+        bytes[12..16].copy_from_slice(&2u32.to_le_bytes());
+
+        // One executable .text section containing CALL rel32.
+        let section = 20usize;
+        bytes[section..section + 5].copy_from_slice(b".text");
+        bytes[section + 16..section + 20].copy_from_slice(&5u32.to_le_bytes());
+        bytes[section + 20..section + 24].copy_from_slice(&(raw_at as u32).to_le_bytes());
+        bytes[section + 24..section + 28].copy_from_slice(&(reloc_at as u32).to_le_bytes());
+        bytes[section + 32..section + 34].copy_from_slice(&1u16.to_le_bytes());
+        bytes[section + 36..section + 40].copy_from_slice(&0x6000_0020u32.to_le_bytes());
+        bytes[raw_at..raw_at + 5].copy_from_slice(&[0xe8, 0, 0, 0, 0]);
+
+        // IMAGE_REL_I386_REL32 against the undefined external symbol at index 1.
+        bytes[reloc_at..reloc_at + 4].copy_from_slice(&1u32.to_le_bytes());
+        bytes[reloc_at + 4..reloc_at + 8].copy_from_slice(&1u32.to_le_bytes());
+        bytes[reloc_at + 8..reloc_at + 10].copy_from_slice(&0x14u16.to_le_bytes());
+
+        // Defined function symbol "entry".
+        bytes[symbols_at..symbols_at + 8].copy_from_slice(b"entry\0\0\0");
+        bytes[symbols_at + 8..symbols_at + 12].copy_from_slice(&0u32.to_le_bytes());
+        bytes[symbols_at + 12..symbols_at + 14].copy_from_slice(&1i16.to_le_bytes());
+        bytes[symbols_at + 14..symbols_at + 16].copy_from_slice(&0x20u16.to_le_bytes());
+        bytes[symbols_at + 16] = 2;
+        bytes[symbols_at + 17] = 0;
+
+        // Undefined external symbol "target".
+        let target = symbols_at + 18;
+        bytes[target..target + 8].copy_from_slice(b"target\0\0");
+        bytes[target + 8..target + 12].copy_from_slice(&0u32.to_le_bytes());
+        bytes[target + 12..target + 14].copy_from_slice(&0i16.to_le_bytes());
+        bytes[target + 14..target + 16].copy_from_slice(&0u16.to_le_bytes());
+        bytes[target + 16] = 2;
+        bytes[target + 17] = 0;
+        bytes[string_at..string_at + 4].copy_from_slice(&4u32.to_le_bytes());
+
+        let hash = "0".repeat(64);
+        let image = layout(&bytes, &hash).unwrap();
+        let pe = 0x40usize;
+        let coff = pe + 4;
+        let optional = coff + 20;
+        assert_eq!(u16::from_le_bytes(image.bytes[coff..coff + 2].try_into().unwrap()), MACHINE_I386);
+        assert_eq!(u16::from_le_bytes(image.bytes[coff + 16..coff + 18].try_into().unwrap()), 224);
+        assert_eq!(u16::from_le_bytes(image.bytes[optional..optional + 2].try_into().unwrap()), 0x10b);
+        assert_eq!(
+            u32::from_le_bytes(image.bytes[optional + 28..optional + 32].try_into().unwrap()),
+            IMAGE_BASE as u32
+        );
+        assert_eq!(image.report.relocations_applied, 1);
+        assert!(image.bytes.windows(2).any(|window| window == [0xff, 0x25]));
+        assert!(image.report.warnings.iter().any(|warning| warning.contains("PE32 image")));
+    }
+
 }
